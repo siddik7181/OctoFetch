@@ -1,0 +1,9 @@
+{
+  "name": "com.octofetch.host",
+  "description": "Octofetch Native Download Host",
+  "path": "__BINARY_PATH__",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://__EXTENSION_ID__/"
+  ]
+}
