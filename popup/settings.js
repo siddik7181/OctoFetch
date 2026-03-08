@@ -140,8 +140,16 @@ function renderDownloadsView({ active, history }) {
 async function poll() {
   try {
     const data = await chrome.runtime.sendMessage({ type: 'GET_DOWNLOADS' });
-    if (data) renderDownloadsView(data);
-  } catch (_) {}
+    if (data) {
+      renderDownloadsView(data);
+      // Poll fast while downloads are active, slow when idle
+      const interval = data.active?.length > 0 ? 300 : 2000;
+      if (pollingTimer) clearTimeout(pollingTimer);
+      pollingTimer = setTimeout(poll, interval);
+    }
+  } catch (_) {
+    pollingTimer = setTimeout(poll, 2000);
+  }
 }
 
 // ── Toggle ────────────────────────────────────────────────────────────────────
@@ -160,8 +168,7 @@ async function initToggle() {
 // ── Init ──────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   initToggle();
-  poll();
-  pollingTimer = setInterval(poll, 1000);
+  poll(); // poll() reschedules itself adaptively
 
   document.getElementById('btn-clear').addEventListener('click', async () => {
     await chrome.runtime.sendMessage({ type: 'CLEAR_HISTORY' });

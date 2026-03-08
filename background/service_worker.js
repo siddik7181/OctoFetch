@@ -164,7 +164,7 @@ async function startDownload({ url, filename, referrer = '' }) {
     id, url, filename,
     cookies: cookieHeader,
     referrer,
-    connections: settings.connections || 8,
+    connections: settings.connections || (8 + Math.floor(Math.random() * 9)), // randomise 8–16 to avoid CDN pattern detection
   });
   return { ok: true, id };
 }

@@ -207,24 +207,43 @@ func (h *Host) startDownload(msg InMessage) {
 func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer string, connections int) error {
 	const minParallelSize = 5 * 1024 * 1024 // only parallelize files > 5 MB
 
+	log.Printf("[%s] START filename=%q connections=%d url=%s", id[:8], filename, connections, url)
+
 	if connections > 1 {
+		t0 := time.Now()
 		head, err := http.NewRequestWithContext(ctx, "HEAD", url, nil)
 		if err == nil {
 			setHeaders(head, cookies, referrer)
-			if resp, err := http.DefaultClient.Do(head); err == nil {
+			resp, err := http.DefaultClient.Do(head)
+			if err != nil {
+				log.Printf("[%s] HEAD failed (%v) → falling back to single", id[:8], err)
+			} else {
 				resp.Body.Close()
-				if resp.Header.Get("Accept-Ranges") == "bytes" && resp.ContentLength >= minParallelSize {
-					return h.fetchParallel(ctx, id, url, filename, cookies, referrer, resp.ContentLength, connections)
+				acceptRanges := resp.Header.Get("Accept-Ranges")
+				contentLen := resp.ContentLength
+				log.Printf("[%s] HEAD done in %v  Accept-Ranges=%q  Content-Length=%d (%s)",
+					id[:8], time.Since(t0).Round(time.Millisecond),
+					acceptRanges, contentLen, formatLogBytes(contentLen))
+				if acceptRanges == "bytes" && contentLen >= minParallelSize {
+					log.Printf("[%s] → parallel mode (%d connections)", id[:8], connections)
+					return h.fetchParallel(ctx, id, url, filename, cookies, referrer, contentLen, connections)
+				}
+				if acceptRanges != "bytes" {
+					log.Printf("[%s] → single mode (server does not support Accept-Ranges)", id[:8])
+				} else {
+					log.Printf("[%s] → single mode (file too small for parallel: %s < 5 MB)", id[:8], formatLogBytes(contentLen))
 				}
 			}
 		}
 	}
+	log.Printf("[%s] → single mode", id[:8])
 	return h.fetchSingle(ctx, id, url, filename, cookies, referrer)
 }
 
 // ── Single-connection download ────────────────────────────────────────────────
 
 func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, referrer string) error {
+	t0 := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return err
@@ -236,6 +255,9 @@ func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, refe
 		return err
 	}
 	defer resp.Body.Close()
+	log.Printf("[%s] GET response in %v  status=%d  Content-Length=%d  Encoding=%q",
+		id[:8], time.Since(t0).Round(time.Millisecond),
+		resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Encoding"))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -258,7 +280,7 @@ func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, refe
 
 	h.db.Exec(`UPDATE downloads SET save_path=? WHERE id=?`, savePath, id)
 
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 256*1024) // 256 KB buffer
 	var bytesReceived, lastCheck int64
 	lastTime := time.Now()
 
@@ -270,10 +292,12 @@ func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, refe
 			}
 			bytesReceived += int64(n)
 
-			if elapsed := time.Since(lastTime).Seconds(); elapsed >= 0.5 {
+			if elapsed := time.Since(lastTime).Seconds(); elapsed >= 0.2 {
 				speed := float64(bytesReceived-lastCheck) / elapsed
 				lastCheck = bytesReceived
 				lastTime = time.Now()
+				log.Printf("[%s] single  received=%s  speed=%s/s",
+					id[:8], formatLogBytes(bytesReceived), formatLogBytes(int64(speed)))
 				h.db.Exec(`UPDATE downloads SET bytes_received=? WHERE id=?`, bytesReceived, id)
 				h.writeMsg(OutMessage{
 					Type: "PROGRESS", ID: id,
@@ -292,6 +316,11 @@ func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, refe
 		}
 	}
 
+	elapsed := time.Since(t0)
+	avgSpeed := float64(bytesReceived) / elapsed.Seconds()
+	log.Printf("[%s] single DONE  total=%s  time=%v  avg=%s/s",
+		id[:8], formatLogBytes(bytesReceived), elapsed.Round(time.Millisecond), formatLogBytes(int64(avgSpeed)))
+
 	h.db.Exec(`UPDATE downloads SET state='complete', bytes_received=?, save_path=?, end_time=? WHERE id=?`,
 		bytesReceived, savePath, now(), id)
 	h.writeMsg(OutMessage{Type: "COMPLETE", ID: id, Filename: filename, SavePath: savePath})
@@ -301,6 +330,7 @@ func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, refe
 // ── Parallel segment download ─────────────────────────────────────────────────
 
 func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, referrer string, totalBytes int64, connections int) error {
+	t0 := time.Now()
 	savePath := uniquePath(filepath.Join(saveDir(), filename))
 	f, err := os.Create(savePath)
 	if err != nil {
@@ -331,10 +361,12 @@ func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, re
 		if i == connections-1 {
 			end = totalBytes - 1 // last segment gets the remainder
 		}
+		log.Printf("[%s] segment %d/%d  bytes=%d-%d (%s)", id[:8], i+1, connections, start, end, formatLogBytes(end-start+1))
 
 		wg.Add(1)
-		go func(start, end int64) {
+		go func(seg int, start, end int64) {
 			defer wg.Done()
+			t := time.Now()
 
 			req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 			if err != nil {
@@ -359,7 +391,7 @@ func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, re
 			}
 			defer resp.Body.Close()
 
-			buf := make([]byte, 32*1024)
+			buf := make([]byte, 256*1024) // 256 KB per segment
 			offset := start
 			for {
 				n, readErr := resp.Body.Read(buf)
@@ -378,7 +410,7 @@ func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, re
 					// Report progress from whichever goroutine crosses the 0.5s mark
 					now := time.Now()
 					errMu.Lock()
-					if elapsed := now.Sub(lastTime).Seconds(); elapsed >= 0.5 {
+					if elapsed := now.Sub(lastTime).Seconds(); elapsed >= 0.2 {
 						speed := float64(written-lastReported) / elapsed
 						lastReported = written
 						lastTime = now
@@ -407,7 +439,11 @@ func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, re
 					return
 				}
 			}
-		}(start, end)
+			segBytes := offset - start
+			segSpeed := float64(segBytes) / time.Since(t).Seconds()
+			log.Printf("[%s] segment %d done  bytes=%s  time=%v  speed=%s/s",
+				id[:8], seg, formatLogBytes(segBytes), time.Since(t).Round(time.Millisecond), formatLogBytes(int64(segSpeed)))
+		}(i+1, start, end)
 	}
 
 	wg.Wait()
@@ -418,6 +454,11 @@ func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, re
 	if firstErr != nil {
 		return firstErr
 	}
+
+	elapsed := time.Since(t0)
+	avgSpeed := float64(totalBytes) / elapsed.Seconds()
+	log.Printf("[%s] parallel DONE  total=%s  time=%v  avg=%s/s",
+		id[:8], formatLogBytes(totalBytes), elapsed.Round(time.Millisecond), formatLogBytes(int64(avgSpeed)))
 
 	h.db.Exec(`UPDATE downloads SET state='complete', bytes_received=?, save_path=?, end_time=? WHERE id=?`,
 		totalBytes, savePath, now(), id)
@@ -443,6 +484,22 @@ func setHeaders(req *http.Request, cookies, referrer string) {
 	if referrer != "" {
 		req.Header.Set("Referer", referrer)
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+}
+
+func formatLogBytes(b int64) string {
+	if b < 0 {
+		return "?"
+	}
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(b)/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.2f MB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.2f KB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
 	}
 }
 
@@ -501,8 +558,18 @@ func (h *Host) sendDownloadsList() {
 	h.writeMsg(OutMessage{Type: "DOWNLOADS_LIST", Active: activeList, History: historyList})
 }
 
+func initLogger() {
+	logFile, err := os.OpenFile(filepath.Join(dataDir(), "debug.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		log.SetOutput(os.Stderr)
+		return
+	}
+	log.SetOutput(logFile)
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+}
+
 func main() {
-	log.SetOutput(os.Stderr)
+	initLogger()
 
 	host, err := NewHost()
 	if err != nil {
