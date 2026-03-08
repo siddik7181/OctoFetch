@@ -101,7 +101,7 @@ function renderHistoryItem(dl) {
 }
 
 // URL to the latest .pkg on GitHub Releases — update after publishing
-const PKG_DOWNLOAD_URL = 'https://github.com/YOUR_USERNAME/octofetch/releases/latest/download/octofetch-host.pkg';
+const PKG_DOWNLOAD_URL = 'https://github.com/siddik7181/octofetch/releases/latest/download/octofetch-host.pkg';
 
 // ── Main render ───────────────────────────────────────────────────────────────
 function renderDownloadsView({ active, history, nativeHostMissing }) {

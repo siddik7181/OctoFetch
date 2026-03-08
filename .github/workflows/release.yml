@@ -1,0 +1,78 @@
+name: Release
+
+# Two ways to trigger:
+#   1. Manual (first time): Actions → Release → Run workflow → paste extension ID
+#   2. Automatic: git tag v1.0.0 && git push --tags (uses CHROME_EXTENSION_ID secret)
+on:
+  workflow_dispatch:
+    inputs:
+      extension_id:
+        description: 'Chrome extension ID (from Chrome Web Store URL)'
+        required: true
+      version:
+        description: 'Version (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-pkg:
+    name: Build macOS .pkg
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native-host/go.mod
+          cache-dependency-path: native-host/go.sum
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve extension ID
+        id: ext
+        run: |
+          # Prefer manual input, fall back to repo secret
+          ID="${{ inputs.extension_id }}"
+          if [ -z "$ID" ]; then
+            ID="${{ secrets.CHROME_EXTENSION_ID }}"
+          fi
+          if [ -z "$ID" ]; then
+            echo "ERROR: No extension ID found. Either pass it as workflow input or set the CHROME_EXTENSION_ID secret."
+            exit 1
+          fi
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Build universal .pkg
+        run: |
+          cd native-host/pkg
+          ./build.sh "${{ steps.ext.outputs.id }}" "${{ steps.version.outputs.version }}"
+
+      - name: Create GitHub Release and upload .pkg
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: "Octofetch v${{ steps.version.outputs.version }}"
+          body: |
+            ## Install
+
+            1. **Add the extension** from the Chrome Web Store
+            2. **Install the companion app** — download and double-click the `.pkg` below
+            3. Reload the extension — the install banner will disappear
+
+            > macOS only. Companion app stores history in SQLite at `~/.octofetch/downloads.db`.
+          files: native-host/octofetch-host-${{ steps.version.outputs.version }}.pkg
+          draft: false
+          prerelease: false
