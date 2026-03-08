@@ -153,14 +153,19 @@ async function startDownload({ url, filename, referrer = '' }) {
   });
   updateBadge();
 
-  // Collect cookies for the URL so the native host can authenticate the request
-  let cookieHeader = '';
-  try {
-    const cookies = await chrome.cookies.getAll({ url });
-    cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-  } catch (_) {}
+  const [settings, cookies] = await Promise.all([
+    getSettings(),
+    chrome.cookies.getAll({ url }).catch(() => []),
+  ]);
+  const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
 
-  sendToHost({ type: 'START_DOWNLOAD', id, url, filename, cookies: cookieHeader, referrer });
+  sendToHost({
+    type: 'START_DOWNLOAD',
+    id, url, filename,
+    cookies: cookieHeader,
+    referrer,
+    connections: settings.connections || 8,
+  });
   return { ok: true, id };
 }
 
@@ -187,9 +192,10 @@ async function handleMessage(msg) {
     case 'GET_SETTINGS':
       return getSettings();
 
-    case 'SAVE_SETTINGS':
+    case 'SAVE_SETTINGS': {
       await chrome.storage.local.set({ settings: msg.settings });
       return { ok: true };
+    }
 
     case 'CANCEL_DOWNLOAD': {
       if (!downloads.has(msg.id)) return { ok: false, error: 'Not found' };

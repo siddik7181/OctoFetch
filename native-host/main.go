@@ -14,8 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-	
+
 	_ "modernc.org/sqlite"
 )
 
@@ -36,13 +37,14 @@ func saveDir() string {
 // ── Message types ─────────────────────────────────────────────────────────────
 
 type InMessage struct {
-	Type     string `json:"type"`
-	ID       string `json:"id"`
-	URL      string `json:"url"`
-	Filename string `json:"filename"`
-	Cookies  string `json:"cookies"`
-	Referrer string `json:"referrer"`
-	Path     string `json:"path"`
+	Type        string `json:"type"`
+	ID          string `json:"id"`
+	URL         string `json:"url"`
+	Filename    string `json:"filename"`
+	Cookies     string `json:"cookies"`
+	Referrer    string `json:"referrer"`
+	Path        string `json:"path"`
+	Connections int    `json:"connections"`
 }
 
 type OutMessage struct {
@@ -88,21 +90,20 @@ func NewHost() (*Host, error) {
 	}
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS downloads (
-			id            TEXT PRIMARY KEY,
-			url           TEXT NOT NULL,
-			filename      TEXT NOT NULL,
-			save_path     TEXT DEFAULT '',
+			id             TEXT PRIMARY KEY,
+			url            TEXT NOT NULL,
+			filename       TEXT NOT NULL,
+			save_path      TEXT DEFAULT '',
 			bytes_received INTEGER DEFAULT 0,
-			total_bytes   INTEGER DEFAULT 0,
-			state         TEXT DEFAULT 'downloading',
-			error         TEXT DEFAULT '',
-			start_time    TEXT,
-			end_time      TEXT DEFAULT ''
+			total_bytes    INTEGER DEFAULT 0,
+			state          TEXT DEFAULT 'downloading',
+			error          TEXT DEFAULT '',
+			start_time     TEXT,
+			end_time       TEXT DEFAULT ''
 		)`)
 	if err != nil {
 		return nil, err
 	}
-	// Mark any lingering in-progress rows as interrupted (host was killed mid-download)
 	db.Exec(`UPDATE downloads SET state='error', error='Interrupted', end_time=?
 	         WHERE state='downloading'`, now())
 	return &Host{db: db, active: make(map[string]context.CancelFunc)}, nil
@@ -159,12 +160,11 @@ func (h *Host) handle(msg InMessage) {
 	case "CLEAR_HISTORY":
 		h.db.Exec(`DELETE FROM downloads WHERE state != 'downloading'`)
 	case "SHOW_IN_FINDER":
-		// -R selects the file in Finder without opening it
 		exec.Command("open", "-R", msg.Path).Run()
 	}
 }
 
-// ── Download Engine ───────────────────────────────────────────────────────────
+// ── Download Dispatch ─────────────────────────────────────────────────────────
 
 func (h *Host) startDownload(msg InMessage) {
 	h.db.Exec(
@@ -184,7 +184,12 @@ func (h *Host) startDownload(msg InMessage) {
 			h.mu.Unlock()
 		}()
 
-		err := h.fetch(ctx, msg.ID, msg.URL, msg.Filename, msg.Cookies, msg.Referrer)
+		conns := msg.Connections
+		if conns < 1 {
+			conns = 1
+		}
+
+		err := h.fetch(ctx, msg.ID, msg.URL, msg.Filename, msg.Cookies, msg.Referrer, conns)
 		if err == nil {
 			return
 		}
@@ -198,28 +203,33 @@ func (h *Host) startDownload(msg InMessage) {
 	}()
 }
 
-func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer string) error {
+// fetch checks server capabilities then dispatches to parallel or single.
+func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer string, connections int) error {
+	const minParallelSize = 5 * 1024 * 1024 // only parallelize files > 5 MB
+
+	if connections > 1 {
+		head, err := http.NewRequestWithContext(ctx, "HEAD", url, nil)
+		if err == nil {
+			setHeaders(head, cookies, referrer)
+			if resp, err := http.DefaultClient.Do(head); err == nil {
+				resp.Body.Close()
+				if resp.Header.Get("Accept-Ranges") == "bytes" && resp.ContentLength >= minParallelSize {
+					return h.fetchParallel(ctx, id, url, filename, cookies, referrer, resp.ContentLength, connections)
+				}
+			}
+		}
+	}
+	return h.fetchSingle(ctx, id, url, filename, cookies, referrer)
+}
+
+// ── Single-connection download ────────────────────────────────────────────────
+
+func (h *Host) fetchSingle(ctx context.Context, id, url, filename, cookies, referrer string) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
-	// Mimic a real browser request to satisfy CDN/server validation
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Accept-Encoding", "identity") // avoid compressed responses we'd have to decompress manually
-	req.Header.Set("Sec-Fetch-Dest", "document")
-	req.Header.Set("Sec-Fetch-Mode", "navigate")
-	req.Header.Set("Sec-Fetch-Site", "none")
-	req.Header.Set("Sec-Fetch-User", "?1")
-	req.Header.Set("Upgrade-Insecure-Requests", "1")
-	if cookies != "" {
-		req.Header.Set("Cookie", cookies)
-	}
-	if referrer != "" {
-		req.Header.Set("Referer", referrer)
-		req.Header.Set("Sec-Fetch-Site", "same-origin")
-	}
+	setHeaders(req, cookies, referrer)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -228,7 +238,6 @@ func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer s
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Read up to 512 bytes of the error body to surface the server's reason
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		msg := strings.TrimSpace(string(body))
 		if msg == "" {
@@ -237,10 +246,9 @@ func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer s
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
 
-	totalBytes := resp.ContentLength // -1 if server doesn't send Content-Length
+	totalBytes := resp.ContentLength
 	h.db.Exec(`UPDATE downloads SET total_bytes=? WHERE id=?`, totalBytes, id)
 
-	// Deduplicate filename if it already exists
 	savePath := uniquePath(filepath.Join(saveDir(), filename))
 	f, err := os.Create(savePath)
 	if err != nil {
@@ -268,11 +276,8 @@ func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer s
 				lastTime = time.Now()
 				h.db.Exec(`UPDATE downloads SET bytes_received=? WHERE id=?`, bytesReceived, id)
 				h.writeMsg(OutMessage{
-					Type:          "PROGRESS",
-					ID:            id,
-					BytesReceived: bytesReceived,
-					TotalBytes:    totalBytes,
-					Speed:         speed,
+					Type: "PROGRESS", ID: id,
+					BytesReceived: bytesReceived, TotalBytes: totalBytes, Speed: speed,
 				})
 			}
 		}
@@ -291,6 +296,169 @@ func (h *Host) fetch(ctx context.Context, id, url, filename, cookies, referrer s
 		bytesReceived, savePath, now(), id)
 	h.writeMsg(OutMessage{Type: "COMPLETE", ID: id, Filename: filename, SavePath: savePath})
 	return nil
+}
+
+// ── Parallel segment download ─────────────────────────────────────────────────
+
+func (h *Host) fetchParallel(ctx context.Context, id, url, filename, cookies, referrer string, totalBytes int64, connections int) error {
+	savePath := uniquePath(filepath.Join(saveDir(), filename))
+	f, err := os.Create(savePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// Pre-allocate the full file size so WriteAt works concurrently
+	if err := f.Truncate(totalBytes); err != nil {
+		return err
+	}
+
+	h.db.Exec(`UPDATE downloads SET total_bytes=?, save_path=? WHERE id=?`, totalBytes, savePath, id)
+
+	segSize := totalBytes / int64(connections)
+	var (
+		wg           sync.WaitGroup
+		firstErr     error
+		errMu        sync.Mutex
+		totalWritten int64 // atomic
+		lastReported int64
+		lastTime     = time.Now()
+	)
+
+	for i := 0; i < connections; i++ {
+		start := int64(i) * segSize
+		end := start + segSize - 1
+		if i == connections-1 {
+			end = totalBytes - 1 // last segment gets the remainder
+		}
+
+		wg.Add(1)
+		go func(start, end int64) {
+			defer wg.Done()
+
+			req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			setHeaders(req, cookies, referrer)
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			defer resp.Body.Close()
+
+			buf := make([]byte, 32*1024)
+			offset := start
+			for {
+				n, readErr := resp.Body.Read(buf)
+				if n > 0 {
+					if _, writeErr := f.WriteAt(buf[:n], offset); writeErr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = writeErr
+						}
+						errMu.Unlock()
+						return
+					}
+					offset += int64(n)
+					written := atomic.AddInt64(&totalWritten, int64(n))
+
+					// Report progress from whichever goroutine crosses the 0.5s mark
+					now := time.Now()
+					errMu.Lock()
+					if elapsed := now.Sub(lastTime).Seconds(); elapsed >= 0.5 {
+						speed := float64(written-lastReported) / elapsed
+						lastReported = written
+						lastTime = now
+						errMu.Unlock()
+						h.db.Exec(`UPDATE downloads SET bytes_received=? WHERE id=?`, written, id)
+						h.writeMsg(OutMessage{
+							Type: "PROGRESS", ID: id,
+							BytesReceived: written, TotalBytes: totalBytes, Speed: speed,
+						})
+					} else {
+						errMu.Unlock()
+					}
+				}
+				if readErr == io.EOF {
+					break
+				}
+				if readErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = readErr
+					}
+					errMu.Unlock()
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+			}
+		}(start, end)
+	}
+
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+
+	h.db.Exec(`UPDATE downloads SET state='complete', bytes_received=?, save_path=?, end_time=? WHERE id=?`,
+		totalBytes, savePath, now(), id)
+	h.writeMsg(OutMessage{Type: "COMPLETE", ID: id, Filename: filename, SavePath: savePath})
+	return nil
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+func setHeaders(req *http.Request, cookies, referrer string) {
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-User", "?1")
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+	if referrer != "" {
+		req.Header.Set("Referer", referrer)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+}
+
+func uniquePath(path string) string {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return path
+	}
+	ext := filepath.Ext(path)
+	base := path[:len(path)-len(ext)]
+	for i := 1; i < 1000; i++ {
+		candidate := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
+	return path
 }
 
 func (h *Host) cancelDownload(id string) {
@@ -333,26 +501,7 @@ func (h *Host) sendDownloadsList() {
 	h.writeMsg(OutMessage{Type: "DOWNLOADS_LIST", Active: activeList, History: historyList})
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-// uniquePath returns a non-conflicting file path by appending (1), (2), etc.
-func uniquePath(path string) string {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return path
-	}
-	ext := filepath.Ext(path)
-	base := path[:len(path)-len(ext)]
-	for i := 1; i < 1000; i++ {
-		candidate := fmt.Sprintf("%s (%d)%s", base, i, ext)
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
-		}
-	}
-	return path
-}
-
 func main() {
-	// Silence log output — stdout is reserved for native messaging protocol
 	log.SetOutput(os.Stderr)
 
 	host, err := NewHost()
