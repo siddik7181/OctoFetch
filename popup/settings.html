@@ -105,6 +105,25 @@
       cursor: pointer; transition: background .15s; margin-top: 5px;
     }
     .cancel-btn:hover { background: #334155; }
+
+    /* ── Install banner ── */
+    #install-banner {
+      display: none;
+      margin: 10px 14px;
+      padding: 10px 12px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 6px;
+    }
+    #install-banner p { font-size: 12px; color: #94a3b8; margin-bottom: 8px; line-height: 1.5; }
+    #install-banner a {
+      display: inline-block;
+      background: #38bdf8; color: #0f172a;
+      font-size: 12px; font-weight: 600;
+      padding: 5px 12px; border-radius: 4px;
+      text-decoration: none;
+    }
+    #install-banner a:hover { background: #7dd3fc; }
   </style>
 </head>
 <body>
@@ -116,6 +135,11 @@
     <span class="slider"></span>
   </label>
 </header>
+
+<div id="install-banner">
+  <p>⚠️ Octofetch companion app is not installed. Downloads won't be intercepted until you install it.</p>
+  <a id="install-link" href="#" target="_blank">Download Installer (.pkg)</a>
+</div>
 
 <div id="active-list"></div>
 <div id="dl-list"></div>

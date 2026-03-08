@@ -16,9 +16,14 @@ function connectNativeHost() {
   nativePort.onMessage.addListener(handleNativeMessage);
   nativePort.onDisconnect.addListener(() => {
     nativePort = null;
-    const err = chrome.runtime.lastError?.message;
+    const err = chrome.runtime.lastError?.message ?? '';
+    // "Specified native messaging host not found" means the .pkg was never installed
+    const missing = err.toLowerCase().includes('not found') || err.toLowerCase().includes('cannot find');
+    chrome.storage.local.set({ nativeHostMissing: missing });
     if (err) console.error('[Octofetch] Native host disconnected:', err);
   });
+  // Clear missing flag on successful connect
+  chrome.storage.local.set({ nativeHostMissing: false });
 }
 
 function ensureNativePort() {
@@ -43,42 +48,18 @@ function handleNativeMessage(msg) {
       break;
     }
     case 'COMPLETE': {
-      const dl = downloads.get(msg.id);
-      if (dl) {
-        dl.state    = 'complete';
-        dl.endTime  = new Date().toISOString();
-        dl.savePath = msg.savePath;
-        addToHistory(msg.id);
-        downloads.delete(msg.id);
-        updateBadge();
-        showNotification('Download Complete', msg.filename);
-      }
+      const dl = finalizeDownload(msg.id, { state: 'complete', savePath: msg.savePath });
+      if (dl) showNotification('Download Complete', msg.filename);
       break;
     }
     case 'ERROR': {
-      const dl = downloads.get(msg.id);
-      if (dl) {
-        dl.state   = 'error';
-        dl.error   = msg.error;
-        dl.endTime = new Date().toISOString();
-        addToHistory(msg.id);
-        downloads.delete(msg.id);
-        updateBadge();
-        showNotification('Download Failed', dl.filename);
-      }
+      const dl = finalizeDownload(msg.id, { state: 'error', error: msg.error });
+      if (dl) showNotification('Download Failed', dl.filename);
       break;
     }
-    case 'CANCELLED': {
-      const dl = downloads.get(msg.id);
-      if (dl) {
-        dl.state   = 'cancelled';
-        dl.endTime = new Date().toISOString();
-        addToHistory(msg.id);
-        downloads.delete(msg.id);
-        updateBadge();
-      }
+    case 'CANCELLED':
+      finalizeDownload(msg.id, { state: 'cancelled' });
       break;
-    }
     case 'DOWNLOADS_LIST': {
       // Reconcile: restore any in-progress downloads we lost when the SW was killed
       for (const record of (msg.active ?? [])) {
@@ -108,6 +89,16 @@ async function getSettings() {
   return settings ?? { enabled: true, speedLimit: 0, connections: 1 };
 }
 
+function finalizeDownload(id, patch = {}) {
+  const dl = downloads.get(id);
+  if (!dl) return null;
+  Object.assign(dl, { endTime: new Date().toISOString(), ...patch });
+  addToHistory(id); // fire-and-forget — snapshot dl before deletion
+  downloads.delete(id);
+  updateBadge();
+  return dl;
+}
+
 async function addToHistory(id) {
   const dl = downloads.get(id);
   if (!dl) return;
@@ -133,8 +124,8 @@ function showNotification(title, message) {
 
 async function buildDownloadsList() {
   const active = [...downloads.values()];
-  const { downloadHistory = [] } = await chrome.storage.local.get('downloadHistory');
-  return { active, history: downloadHistory };
+  const { downloadHistory = [], nativeHostMissing = false } = await chrome.storage.local.get(['downloadHistory', 'nativeHostMissing']);
+  return { active, history: downloadHistory, nativeHostMissing };
 }
 
 // ── Core: startDownload ───────────────────────────────────────────────────────

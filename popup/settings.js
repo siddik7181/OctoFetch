@@ -22,6 +22,16 @@ function formatDuration(startTime, endTime) {
   return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
+function calcPct(dl) {
+  return dl.totalBytes > 0 ? Math.round((dl.bytesReceived / dl.totalBytes) * 100) : 0;
+}
+
+function formatMeta(dl) {
+  const total = dl.totalBytes > 0 ? formatBytes(dl.totalBytes) : '?';
+  const speed = dl.currentSpeed > 0 ? formatSpeed(dl.currentSpeed) : '…';
+  return `${formatBytes(dl.bytesReceived)} / ${total}  •  ${speed}`;
+}
+
 function fileIcon(filename) {
   const ext = (filename || '').split('.').pop().toLowerCase();
   if (['mp4', 'mkv', 'avi', 'mov', 'webm'].includes(ext)) return '🎬';
@@ -33,10 +43,8 @@ function fileIcon(filename) {
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
 function renderActiveItem(dl) {
-  const pct = dl.totalBytes > 0 ? Math.round((dl.bytesReceived / dl.totalBytes) * 100) : 0;
-  const received = formatBytes(dl.bytesReceived);
-  const total    = dl.totalBytes > 0 ? formatBytes(dl.totalBytes) : '?';
-  const speed    = dl.currentSpeed > 0 ? formatSpeed(dl.currentSpeed) : '…';
+  const pct = calcPct(dl);
+  const pctLabel = dl.totalBytes > 0 ? `${pct}%` : '…';
 
   const el = document.createElement('div');
   el.className = 'active-item';
@@ -44,24 +52,23 @@ function renderActiveItem(dl) {
   el.innerHTML = `
     <div class="active-header">
       <div class="active-name" title="${dl.filename}">${dl.filename}</div>
-      <div class="active-pct">${dl.totalBytes > 0 ? pct + '%' : '…'}</div>
+      <div class="active-pct">${pctLabel}</div>
     </div>
     <div class="progress-track">
       <div class="progress-fill" style="width:${pct}%"></div>
     </div>
-    <div class="active-meta">${received} / ${total}  •  ${speed}</div>
+    <div class="active-meta">${formatMeta(dl)}</div>
     <button class="cancel-btn" data-id="${dl.id}">Cancel</button>
   `;
   return el;
 }
 
 function updateActiveItem(el, dl) {
-  const pct = dl.totalBytes > 0 ? Math.round((dl.bytesReceived / dl.totalBytes) * 100) : 0;
+  const pct = calcPct(dl);
   el.querySelector('.active-name').textContent   = dl.filename;
-  el.querySelector('.active-pct').textContent    = dl.totalBytes > 0 ? pct + '%' : '…';
-  el.querySelector('.progress-fill').style.width = pct + '%';
-  el.querySelector('.active-meta').textContent   =
-    `${formatBytes(dl.bytesReceived)} / ${dl.totalBytes > 0 ? formatBytes(dl.totalBytes) : '?'}  •  ${dl.currentSpeed > 0 ? formatSpeed(dl.currentSpeed) : '…'}`;
+  el.querySelector('.active-pct').textContent    = dl.totalBytes > 0 ? `${pct}%` : '…';
+  el.querySelector('.progress-fill').style.width = `${pct}%`;
+  el.querySelector('.active-meta').textContent   = formatMeta(dl);
 }
 
 function renderHistoryItem(dl) {
@@ -93,8 +100,15 @@ function renderHistoryItem(dl) {
   return el;
 }
 
+// URL to the latest .pkg on GitHub Releases — update after publishing
+const PKG_DOWNLOAD_URL = 'https://github.com/YOUR_USERNAME/octofetch/releases/latest/download/octofetch-host.pkg';
+
 // ── Main render ───────────────────────────────────────────────────────────────
-function renderDownloadsView({ active, history }) {
+function renderDownloadsView({ active, history, nativeHostMissing }) {
+  const banner = document.getElementById('install-banner');
+  document.getElementById('install-link').href = PKG_DOWNLOAD_URL;
+  banner.style.display = nativeHostMissing ? 'block' : 'none';
+
   const activeList = document.getElementById('active-list');
   const dlList     = document.getElementById('dl-list');
 
