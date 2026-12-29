@@ -81,8 +81,8 @@ function renderHistoryItem(dl) {
       ? 'Cancelled'
       : `Error: ${dl.error || 'unknown'}`;
 
-  const actions = isComplete && dl.savePath
-    ? `<div class="item-actions"><button class="finder-btn" data-path="${dl.savePath}" title="Show in Finder">📂</button></div>`
+  const actions = isComplete && dl.downloadId != null
+    ? `<div class="item-actions"><button class="finder-btn" data-download-id="${dl.downloadId}" title="Show in folder">📂</button></div>`
     : isError
       ? `<div class="item-actions"><button class="retry-btn" data-url="${dl.url}" data-filename="${dl.filename}">Retry</button></div>`
       : '';
@@ -100,15 +100,8 @@ function renderHistoryItem(dl) {
   return el;
 }
 
-// URL to the latest .pkg on GitHub Releases — update after publishing
-const PKG_DOWNLOAD_URL = 'https://github.com/siddik7181/octofetch/releases/latest/download/octofetch-host.pkg';
-
 // ── Main render ───────────────────────────────────────────────────────────────
-function renderDownloadsView({ active, history, nativeHostMissing }) {
-  const banner = document.getElementById('install-banner');
-  document.getElementById('install-link').href = PKG_DOWNLOAD_URL;
-  banner.style.display = nativeHostMissing ? 'block' : 'none';
-
+function renderDownloadsView({ active, history }) {
   const activeList = document.getElementById('active-list');
   const dlList     = document.getElementById('dl-list');
 
@@ -138,7 +131,7 @@ function renderDownloadsView({ active, history, nativeHostMissing }) {
     });
   });
   dlList.querySelectorAll('.finder-btn').forEach(btn => {
-    btn.onclick = () => chrome.runtime.sendMessage({ type: 'SHOW_IN_FINDER', path: btn.dataset.path });
+    btn.onclick = () => chrome.downloads.show(Number(btn.dataset.downloadId));
   });
 
   if (active.length === 0 && history.length === 0) {
