@@ -1,6 +1,6 @@
 # Privacy Policy for OctoFetch
 
-**Last Updated:** March 10, 2026
+**Last Updated:** December 30, 2026
 
 ## Overview
 OctoFetch is a browser extension that enhances your download experience by providing advanced download management capabilities. This privacy policy explains how we handle your information.
@@ -11,11 +11,10 @@ OctoFetch is a browser extension that enhances your download experience by provi
 - **Download preferences**: Settings you configure for download behavior
 - **Download history**: Records of your downloads for management purposes
 - **Extension settings**: Your customized extension configuration
-- **Connection settings**: Number of simultaneous connections and other performance preferences
 
 ### Cookies
-- We may access cookies only when necessary to maintain authentication for downloads from websites that require login
-- Cookies are used solely to facilitate downloads from authenticated sources
+- Downloads are requested with your browser's own cookies for that site, so downloads that need a login work
+- The extension does not read or store your cookies
 
 ## How We Use Information
 
@@ -38,13 +37,6 @@ You have complete control over your data:
 - **Access**: All data is stored locally and accessible through the extension interface
 - **Deletion**: You can clear all data through the extension settings
 - **Control**: You can disable the extension at any time to stop data collection
-
-## Native Host Communication
-
-OctoFetch includes a native messaging component for enhanced download capabilities:
-- Communication occurs only between the browser extension and the local native host
-- No external network communication is performed by the native host for data collection
-- The native host operates entirely offline for download management
 
 ## Changes to This Policy
 
