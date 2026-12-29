@@ -14,7 +14,8 @@ permissions:
 jobs:
   build:
     name: Build zip and .pkg
-    runs-on: macos-latest
+    # Intel: macos-latest (arm64) jobs got no runner. The .pkg is universal either way.
+    runs-on: macos-26-intel
     outputs:
       version: ${{ steps.build.outputs.version }}
 
