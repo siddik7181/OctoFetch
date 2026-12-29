@@ -1,7 +1,7 @@
 name: Release
 
-# Pull requests: check and build the extension zip and the macOS .pkg.
-# Push to main: also publish both as a GitHub Release, once per manifest.json version.
+# Pull requests: check, test and zip the extension.
+# Push to main: also publish the zip as a GitHub Release, once per manifest.json version.
 on:
   pull_request:
   push:
@@ -13,44 +13,29 @@ permissions:
 
 jobs:
   build:
-    name: Build zip and .pkg
-    # Intel: macos-latest (arm64) jobs got no runner. The .pkg is universal either way.
-    runs-on: macos-26-intel
+    name: Test and zip
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.build.outputs.version }}
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
-        with:
-          # Not go.mod's 1.22: its binaries abort on current macOS ("missing LC_UUID load command").
-          go-version: stable
-          cache-dependency-path: native-host/go.sum
-
       - name: Check
         run: |
-          node --check background/service_worker.js
-          node --check popup/settings.js
-          cd native-host && go vet ./...
+          for f in background/*.js popup/*.js; do node --input-type=module --check < "$f"; done
+          node test/engine.test.mjs
 
-      - name: Build
+      - name: Zip
         id: build
-        shell: bash # enables pipefail, so a missing "key" fails the build
         run: |
-          VERSION=$(jq -er .version manifest.json)
-          # Chrome derives the extension ID from manifest "key"; the .pkg only accepts that ID.
-          EXTENSION_ID=$(jq -er .key manifest.json | base64 -d | shasum -a 256 | head -c 32 | tr '0-9a-f' 'a-p')
-          mkdir dist
-          zip -r dist/octofetch-extension.zip manifest.json background popup icons
-          native-host/pkg/build.sh "$EXTENSION_ID" "$VERSION"
-          mv "native-host/octofetch-host-$VERSION.pkg" dist/octofetch-host.pkg
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          zip -r octofetch-extension.zip manifest.json background popup icons
+          echo "version=$(jq -er .version manifest.json)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
         with:
           name: dist
-          path: dist/
+          path: octofetch-extension.zip
           if-no-files-found: error
 
   release:
@@ -65,9 +50,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: dist
-          path: dist
 
-      # The popup links to releases/latest/download/octofetch-host.pkg, so asset names carry no version.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,12 +61,12 @@ jobs:
             echo "::notice::v$VERSION is already released. Bump \"version\" in manifest.json to publish a new one."
             exit 0
           fi
-          cat > notes.md << 'EOF'
-          ## Install (macOS, Google Chrome)
+          cat > notes.md << 'NOTES'
+          ## Install (Google Chrome on Windows, macOS or Linux)
 
           1. Download **octofetch-extension.zip** and unzip it into a folder you will keep.
           2. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick that folder.
-          3. Download and open **octofetch-host.pkg** (the companion app). It is not signed, so macOS blocks it the first time: allow it in System Settings → Privacy & Security → **Open Anyway**.
-          4. Click the reload icon on Octofetch in `chrome://extensions`.
-          EOF
-          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "Octofetch v$VERSION" --notes-file notes.md
+
+          To update, replace the folder's contents with the new zip and click the reload icon on Octofetch.
+          NOTES
+          gh release create "v$VERSION" octofetch-extension.zip --target "$GITHUB_SHA" --title "Octofetch v$VERSION" --notes-file notes.md

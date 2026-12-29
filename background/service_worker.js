@@ -1,110 +1,18 @@
-// Octofetch – Phase 2: Native Host Download Manager
-// ES Module (manifest declares "type": "module")
+// Octofetch – takes over large downloads and fetches them in parallel parts.
+// offscreen.js does the downloading; this file decides, saves the result and keeps history.
+import { probe } from './engine.js';
 
-// ── In-Memory State ───────────────────────────────────────────────────────────
-// Mirrors active downloads reported by the native host.
-// key: UUID string
-// value: { id, url, filename, bytesReceived, totalBytes, currentSpeed, state, startTime, endTime, error }
+// Smaller files stay with Chrome.
+const MIN_SIZE = 5 * 1024 * 1024;
+
+// Active downloads. Every message from offscreen.js carries the whole record,
+// so a restarted service worker fills this in again.
 const downloads = new Map();
 
-// ── Native Host Connection ────────────────────────────────────────────────────
-const HOST_NAME = 'com.octofetch.host';
-let nativePort = null;
-
-function connectNativeHost() {
-  nativePort = chrome.runtime.connectNative(HOST_NAME);
-  nativePort.onMessage.addListener(handleNativeMessage);
-  nativePort.onDisconnect.addListener(() => {
-    nativePort = null;
-    const err = chrome.runtime.lastError?.message ?? '';
-    // "Specified native messaging host not found" means the .pkg was never installed
-    const missing = err.toLowerCase().includes('not found') || err.toLowerCase().includes('cannot find');
-    chrome.storage.local.set({ nativeHostMissing: missing });
-    if (err) console.error('[Octofetch] Native host disconnected:', err);
-  });
-  // Clear missing flag on successful connect
-  chrome.storage.local.set({ nativeHostMissing: false });
-}
-
-function ensureNativePort() {
-  if (!nativePort) connectNativeHost();
-  return nativePort;
-}
-
-function sendToHost(msg) {
-  ensureNativePort().postMessage(msg);
-}
-
-// ── Native Message Handler ────────────────────────────────────────────────────
-function handleNativeMessage(msg) {
-  switch (msg.type) {
-    case 'PROGRESS': {
-      const dl = downloads.get(msg.id);
-      if (dl) {
-        dl.bytesReceived = msg.bytesReceived;
-        dl.totalBytes    = msg.totalBytes;
-        dl.currentSpeed  = msg.speed;
-      }
-      break;
-    }
-    case 'COMPLETE': {
-      const dl = finalizeDownload(msg.id, { state: 'complete', savePath: msg.savePath });
-      if (dl) showNotification('Download Complete', msg.filename);
-      break;
-    }
-    case 'ERROR': {
-      const dl = finalizeDownload(msg.id, { state: 'error', error: msg.error });
-      if (dl) showNotification('Download Failed', dl.filename);
-      break;
-    }
-    case 'CANCELLED':
-      finalizeDownload(msg.id, { state: 'cancelled' });
-      break;
-    case 'DOWNLOADS_LIST': {
-      // Reconcile: restore any in-progress downloads we lost when the SW was killed
-      for (const record of (msg.active ?? [])) {
-        if (!downloads.has(record.id)) {
-          downloads.set(record.id, { ...record });
-        }
-      }
-      updateBadge();
-      break;
-    }
-  }
-}
-
 // ── Utilities ─────────────────────────────────────────────────────────────────
-function extractFilename(url) {
-  try {
-    const pathname = new URL(url).pathname;
-    const name = pathname.split('/').pop();
-    return decodeURIComponent(name) || 'download';
-  } catch {
-    return 'download';
-  }
-}
-
 async function getSettings() {
   const { settings } = await chrome.storage.local.get('settings');
-  return settings ?? { enabled: true, speedLimit: 0, connections: 1 };
-}
-
-function finalizeDownload(id, patch = {}) {
-  const dl = downloads.get(id);
-  if (!dl) return null;
-  Object.assign(dl, { endTime: new Date().toISOString(), ...patch });
-  addToHistory(id); // fire-and-forget — snapshot dl before deletion
-  downloads.delete(id);
-  updateBadge();
-  return dl;
-}
-
-async function addToHistory(id) {
-  const dl = downloads.get(id);
-  if (!dl) return;
-  const { downloadHistory = [] } = await chrome.storage.local.get('downloadHistory');
-  const updated = [{ ...dl }, ...downloadHistory].slice(0, 200);
-  await chrome.storage.local.set({ downloadHistory: updated });
+  return { enabled: true, ...settings };
 }
 
 function updateBadge() {
@@ -122,88 +30,178 @@ function showNotification(title, message) {
   });
 }
 
-async function buildDownloadsList() {
-  const active = [...downloads.values()];
-  const { downloadHistory = [], nativeHostMissing = false } = await chrome.storage.local.get(['downloadHistory', 'nativeHostMissing']);
-  return { active, history: downloadHistory, nativeHostMissing };
+// ── Offscreen document ────────────────────────────────────────────────────────
+let opening = null;
+
+function ensureOffscreen() {
+  opening ??= (async () => {
+    const open = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+    if (open.length) return;
+    await chrome.offscreen.createDocument({
+      url: 'background/offscreen.html',
+      reasons: ['BLOBS'],
+      justification: 'Join downloaded parts into one file',
+    });
+  })().finally(() => { opening = null; });
+  return opening;
 }
 
-// ── Core: startDownload ───────────────────────────────────────────────────────
-async function startDownload({ url, filename, referrer = '' }) {
-  const id = crypto.randomUUID();
+const sendToOffscreen = msg => chrome.runtime.sendMessage({ target: 'offscreen', ...msg });
 
-  downloads.set(id, {
-    id,
+// ── Download lifecycle ────────────────────────────────────────────────────────
+// Returns a job if the server can send this exact file in parts, otherwise null.
+// `url` is the original link; `source` is the address to ask, after any redirects.
+// `expectedSize` is what Chrome is receiving. A different answer means a second request gets
+// something else (one-time link, form result, login page), so that download is left alone.
+async function prepare(url, source, filename, expectedSize) {
+  const file = await probe(source);
+  if (!file || file.size < MIN_SIZE || (expectedSize && file.size !== expectedSize)) return null;
+  await ensureOffscreen();
+  return {
+    id: crypto.randomUUID(),
     url,
+    fetchUrl: file.url,
     filename,
+    totalBytes: file.size,
+    version: file.version,
     bytesReceived: 0,
-    totalBytes:    0,
-    currentSpeed:  0,
-    state:         'downloading',
-    startTime:     new Date().toISOString(),
-  });
-  updateBadge();
-
-  const [settings, cookies] = await Promise.all([
-    getSettings(),
-    chrome.cookies.getAll({ url }).catch(() => []),
-  ]);
-  const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-
-  sendToHost({
-    type: 'START_DOWNLOAD',
-    id, url, filename,
-    cookies: cookieHeader,
-    referrer,
-    connections: settings.connections || (8 + Math.floor(Math.random() * 9)), // randomise 8–16 to avoid CDN pattern detection
-  });
-  return { ok: true, id };
+    currentSpeed: 0,
+    state: 'downloading',
+    startTime: new Date().toISOString(),
+  };
 }
+
+async function launch(job) {
+  downloads.set(job.id, job);
+  updateBadge();
+  // Also stored, so a job lost to a closed browser still shows up (see recover).
+  await chrome.storage.local.set({ [`job:${job.id}`]: job });
+  await sendToOffscreen({ type: 'START', job }).catch(e => fail(job, e.message));
+}
+
+async function finish(job, patch) {
+  downloads.delete(job.id);
+  updateBadge();
+  await chrome.storage.local.remove(`job:${job.id}`);
+  const { downloadHistory = [] } = await chrome.storage.local.get('downloadHistory');
+  const entry = { ...job, endTime: new Date().toISOString(), ...patch };
+  await chrome.storage.local.set({ downloadHistory: [entry, ...downloadHistory].slice(0, 200) });
+}
+
+// Anything that goes wrong hands the file back to Chrome's normal download.
+async function fail(job, error) {
+  await finish(job, { state: 'error', error: `${error}. Chrome is downloading it normally.` });
+  // A redirected address may have expired by now; then start again from the original link.
+  const alive = await probe(job.fetchUrl).catch(() => null);
+  await chrome.downloads.download({ url: alive ? job.fetchUrl : job.url });
+}
+
+// Runs after a browser start or extension reload, when nothing can still be downloading.
+// ponytail: no resume; the entry gets a Retry button.
+async function recover() {
+  const stored = await chrome.storage.local.get(null);
+  const lost = Object.keys(stored).filter(key => key.startsWith('job:'));
+  for (const key of lost) await finish(stored[key], { state: 'error', error: 'Chrome closed before it finished' });
+  if (lost.length) await ensureOffscreen(); // opening it deletes the leftover parts
+}
+chrome.runtime.onStartup.addListener(recover);
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason !== 'chrome_update') recover(); // a Chrome update also fires onStartup
+});
+
+async function save(job, blobUrl) {
+  // Stored before download() so the listeners below always find it, even after a restart.
+  await chrome.storage.session.set({ [blobUrl]: job });
+  await chrome.downloads.download({ url: blobUrl });
+}
+
+chrome.downloads.onChanged.addListener(async ({ id, state }) => {
+  if (!state || state.current === 'in_progress') return;
+  const [item] = await chrome.downloads.search({ id });
+  if (!item) return;
+  const { [item.url]: job } = await chrome.storage.session.get(item.url);
+  if (!job) return; // not one of our saves
+
+  await chrome.storage.session.remove(item.url);
+  sendToOffscreen({ type: 'CLEANUP', blobUrl: item.url }).catch(() => {});
+  if (state.current === 'complete') {
+    await finish(job, { state: 'complete', downloadId: id });
+    showNotification('Download Complete', job.filename);
+  } else {
+    await finish(job, { state: 'error', error: item.error || 'Could not save the file' });
+    showNotification('Download Failed', job.filename);
+  }
+});
 
 // ── Interceptor ───────────────────────────────────────────────────────────────
-function onDeterminingFilename(downloadItem, suggest) {
-  const filename = downloadItem.filename || extractFilename(downloadItem.url);
+async function takeOver(item) {
+  const source = item.finalUrl || item.url;
+  if (item.incognito || !/^https?:/.test(source) || !(item.totalBytes >= MIN_SIZE)) return;
+  if (item.danger !== 'safe' && item.danger !== 'accepted') return; // Chrome shows its warning
+  if (!(await getSettings()).enabled) return;
 
-  // Must call suggest() synchronously — Chrome invalidates the callback after this tick
-  suggest({ filename });
-
-  getSettings().then(settings => {
-    if (!settings.enabled) return;
-    setTimeout(() => chrome.downloads.cancel(downloadItem.id), 0);
-    startDownload({ url: downloadItem.url, filename, referrer: downloadItem.referrer || '' });
-  });
+  const job = await prepare(item.url, source, item.filename, item.totalBytes);
+  if (!job) return;
+  await chrome.downloads.cancel(item.id);
+  await chrome.downloads.erase({ id: item.id }); // no stray "cancelled" entry in Chrome's list
+  await launch(job);
 }
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (item.byExtensionId === chrome.runtime.id) {
+    // Our own save: name it here, because download()'s filename is ignored when this listener exists.
+    chrome.storage.session.get(item.url)
+      .then(({ [item.url]: job }) => suggest(job && { filename: job.filename, conflictAction: 'uniquify' }));
+  } else {
+    takeOver(item).catch(console.error).finally(() => suggest());
+  }
+  // Chrome waits for suggest(), so the download cannot finish while we decide.
+  return true;
+});
 
 // ── Message Handler ───────────────────────────────────────────────────────────
 async function handleMessage(msg) {
   switch (msg.type) {
-    case 'GET_DOWNLOADS':
-      return buildDownloadsList();
+    case 'PROGRESS':
+      downloads.set(msg.job.id, msg.job);
+      updateBadge();
+      return;
+
+    case 'PARTS_DONE':
+      downloads.set(msg.job.id, msg.job);
+      return save(msg.job, msg.blobUrl).catch(e => fail(msg.job, e.message));
+
+    case 'FAILED':
+      return fail(msg.job, msg.error);
+
+    case 'CANCELLED':
+      return finish(msg.job, { state: 'cancelled' });
+
+    case 'GET_DOWNLOADS': {
+      const { downloadHistory = [] } = await chrome.storage.local.get('downloadHistory');
+      return { active: [...downloads.values()], history: downloadHistory };
+    }
 
     case 'GET_SETTINGS':
       return getSettings();
 
-    case 'SAVE_SETTINGS': {
+    case 'SAVE_SETTINGS':
       await chrome.storage.local.set({ settings: msg.settings });
       return { ok: true };
-    }
 
-    case 'CANCEL_DOWNLOAD': {
-      if (!downloads.has(msg.id)) return { ok: false, error: 'Not found' };
-      sendToHost({ type: 'CANCEL_DOWNLOAD', id: msg.id });
+    case 'CANCEL_DOWNLOAD':
+      await sendToOffscreen({ type: 'CANCEL', id: msg.id });
+      return { ok: true };
+
+    case 'RETRY_DOWNLOAD': {
+      const job = await prepare(msg.url, msg.url, msg.filename).catch(() => null);
+      if (job) await launch(job);
+      else await chrome.downloads.download({ url: msg.url });
       return { ok: true };
     }
-
-    case 'RETRY_DOWNLOAD':
-      return startDownload({ url: msg.url, filename: msg.filename });
-
-    case 'SHOW_IN_FINDER':
-      sendToHost({ type: 'SHOW_IN_FINDER', path: msg.path });
-      return { ok: true };
 
     case 'CLEAR_HISTORY':
       await chrome.storage.local.set({ downloadHistory: [] });
-      sendToHost({ type: 'CLEAR_HISTORY' });
       return { ok: true };
 
     default:
@@ -211,33 +209,7 @@ async function handleMessage(msg) {
   }
 }
 
-// ── Top-Level Init ────────────────────────────────────────────────────────────
-chrome.downloads.onDeterminingFilename.addListener(onDeterminingFilename);
-
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   handleMessage(msg).then(reply).catch(e => reply({ error: e.message }));
   return true; // keep port open for async reply
 });
-
-chrome.alarms.create('keepalive', { periodInMinutes: 0.4 });
-chrome.alarms.onAlarm.addListener(() => {});
-
-chrome.runtime.onInstalled.addListener(async () => {
-  const { settings } = await chrome.storage.local.get('settings');
-  if (!settings) {
-    await chrome.storage.local.set({
-      settings: { enabled: true, speedLimit: 0, connections: 1 },
-      downloadHistory: [],
-    });
-  }
-  // Sync any downloads that survived a previous SW termination
-  sendToHost({ type: 'GET_DOWNLOADS' });
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  sendToHost({ type: 'GET_DOWNLOADS' });
-});
-
-// PHASE 3 – Parallel Segments (IDM-style)
-// In native host fetch(): HEAD → Accept-Ranges: bytes → split into N ranges
-// Parallel fetch with Range headers → merge ordered chunks → write to file
