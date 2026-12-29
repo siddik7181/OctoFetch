@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Octofetch",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Multi-segment parallel download manager with video grabbing. Accelerates downloads using HTTP Range requests.",
 
   "permissions": [
