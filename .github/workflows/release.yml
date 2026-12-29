@@ -20,9 +20,9 @@ jobs:
       version: ${{ steps.build.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # Not go.mod's 1.22: its binaries abort on current macOS ("missing LC_UUID load command").
           go-version: stable
@@ -47,7 +47,7 @@ jobs:
           mv "native-host/octofetch-host-$VERSION.pkg" dist/octofetch-host.pkg
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -62,7 +62,7 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
