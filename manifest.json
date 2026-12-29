@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4GzgyMhMxrz5T1GX1A1Qhh+qTYITxIcMfnAbQPbIYHhnHiuZPIm/mdnb15+7arEeEGgJg2WzjF9ZjgHqXY1yM2dc8REPfNScmf7ycrDD5NlHGgjnZvnzS4/V6VTpigzPUyz0Xws3P+rFQ1WtDp8huCro43kE+osZWL5D/kbqlxEtX0+pz4Dq3pFck27s8HvQPF+zE7q2DLKdoqCuxH0EzIYxoi8hLCFh4KjwuQl/VtUJOq3CEbyLeMfQP2G0SwIkw/CzRekJZjlIgDwuoSbpQ1PvuXo3NmERCd23Q6QlYzZjj149/OSuoipIjZdwdAIsGTNmPmRQdaXX4696JUGd0wIDAQAB",
   "name": "Octofetch",
   "version": "1.0.0",
   "description": "Multi-segment parallel download manager with video grabbing. Accelerates downloads using HTTP Range requests.",

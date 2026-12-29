@@ -1,78 +1,88 @@
 name: Release
 
-# Two ways to trigger:
-#   1. Manual (first time): Actions → Release → Run workflow → paste extension ID
-#   2. Automatic: git tag v1.0.0 && git push --tags (uses CHROME_EXTENSION_ID secret)
+# Pull requests: check and build the extension zip and the macOS .pkg.
+# Push to main: also publish both as a GitHub Release, once per manifest.json version.
 on:
-  workflow_dispatch:
-    inputs:
-      extension_id:
-        description: 'Chrome extension ID (from Chrome Web Store URL)'
-        required: true
-      version:
-        description: 'Version (e.g. 1.0.0)'
-        required: true
-        default: '1.0.0'
+  pull_request:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build-pkg:
-    name: Build macOS .pkg
+  build:
+    name: Build zip and .pkg
     runs-on: macos-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
-          go-version-file: native-host/go.mod
+          # Not go.mod's 1.22: its binaries abort on current macOS ("missing LC_UUID load command").
+          go-version: stable
           cache-dependency-path: native-host/go.sum
 
-      - name: Resolve version
-        id: version
+      - name: Check
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          fi
+          node --check background/service_worker.js
+          node --check popup/settings.js
+          cd native-host && go vet ./...
 
-      - name: Resolve extension ID
-        id: ext
+      - name: Build
+        id: build
+        shell: bash # enables pipefail, so a missing "key" fails the build
         run: |
-          # Prefer manual input, fall back to repo secret
-          ID="${{ inputs.extension_id }}"
-          if [ -z "$ID" ]; then
-            ID="${{ secrets.CHROME_EXTENSION_ID }}"
-          fi
-          if [ -z "$ID" ]; then
-            echo "ERROR: No extension ID found. Either pass it as workflow input or set the CHROME_EXTENSION_ID secret."
-            exit 1
-          fi
-          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          VERSION=$(jq -er .version manifest.json)
+          # Chrome derives the extension ID from manifest "key"; the .pkg only accepts that ID.
+          EXTENSION_ID=$(jq -er .key manifest.json | base64 -d | shasum -a 256 | head -c 32 | tr '0-9a-f' 'a-p')
+          mkdir dist
+          zip -r dist/octofetch-extension.zip manifest.json background popup icons
+          native-host/pkg/build.sh "$EXTENSION_ID" "$VERSION"
+          mv "native-host/octofetch-host-$VERSION.pkg" dist/octofetch-host.pkg
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Build universal .pkg
-        run: |
-          cd native-host/pkg
-          ./build.sh "${{ steps.ext.outputs.id }}" "${{ steps.version.outputs.version }}"
-
-      - name: Create GitHub Release and upload .pkg
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: v${{ steps.version.outputs.version }}
-          name: "Octofetch v${{ steps.version.outputs.version }}"
-          body: |
-            ## Install
+          name: dist
+          path: dist/
+          if-no-files-found: error
 
-            1. **Add the extension** from the Chrome Web Store
-            2. **Install the companion app** — download and double-click the `.pkg` below
-            3. Reload the extension — the install banner will disappear
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
-            > macOS only. Companion app stores history in SQLite at `~/.octofetch/downloads.db`.
-          files: native-host/octofetch-host-${{ steps.version.outputs.version }}.pkg
-          draft: false
-          prerelease: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      # The popup links to releases/latest/download/octofetch-host.pkg, so asset names carry no version.
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "::notice::v$VERSION is already released. Bump \"version\" in manifest.json to publish a new one."
+            exit 0
+          fi
+          cat > notes.md << 'EOF'
+          ## Install (macOS, Google Chrome)
+
+          1. Download **octofetch-extension.zip** and unzip it into a folder you will keep.
+          2. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick that folder.
+          3. Download and open **octofetch-host.pkg** (the companion app). It is not signed, so macOS blocks it the first time: allow it in System Settings → Privacy & Security → **Open Anyway**.
+          4. Click the reload icon on Octofetch in `chrome://extensions`.
+          EOF
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "Octofetch v$VERSION" --notes-file notes.md
