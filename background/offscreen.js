@@ -1,6 +1,6 @@
 // Offscreen document: does the downloading. Unlike the service worker it stays alive and can
 // make blob URLs. It only has chrome.runtime, so it reports back by message.
-import { downloadParts } from './engine.js';
+import { downloadParts, probe } from './engine.js';
 
 const aborters = new Map(); // job id → AbortController
 const blobs = new Map();    // blob URL → job id
@@ -29,6 +29,11 @@ async function run(job) {
       size: job.totalBytes,
       version: job.version,
       signal: aborter.signal,
+      // Ask the original link for a new address if the old one has expired.
+      refresh: async () => {
+        const file = await probe(job.url);
+        return file?.size === job.totalBytes ? file.url : null;
+      },
       openSink: async i => {
         files[i] = await dir.getFileHandle(String(i), { create: true });
         return files[i].createWritable();
@@ -66,7 +71,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     const id = blobs.get(msg.blobUrl);
     URL.revokeObjectURL(msg.blobUrl);
     blobs.delete(msg.blobUrl);
-    if (id) removeParts(id);
+    // Reply after the disk space is free: a failed save is retried right after this.
+    (id ? removeParts(id) : Promise.resolve()).then(() => reply({ ok: true }));
+    return true;
   }
   reply({ ok: true });
 });

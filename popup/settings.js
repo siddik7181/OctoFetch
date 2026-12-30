@@ -27,6 +27,7 @@ function calcPct(dl) {
 }
 
 function formatMeta(dl) {
+  if (dl.state === 'saving') return 'Saving to Downloads…';
   const total = dl.totalBytes > 0 ? formatBytes(dl.totalBytes) : '?';
   const speed = dl.currentSpeed > 0 ? formatSpeed(dl.currentSpeed) : '…';
   return `${formatBytes(dl.bytesReceived)} / ${total}  •  ${speed}`;
@@ -69,6 +70,7 @@ function updateActiveItem(el, dl) {
   el.querySelector('.active-pct').textContent    = dl.totalBytes > 0 ? `${pct}%` : '…';
   el.querySelector('.progress-fill').style.width = `${pct}%`;
   el.querySelector('.active-meta').textContent   = formatMeta(dl);
+  el.querySelector('.cancel-btn').hidden = dl.state === 'saving'; // nothing left to cancel
 }
 
 function renderHistoryItem(dl) {

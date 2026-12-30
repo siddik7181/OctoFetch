@@ -4,6 +4,8 @@ import { probe } from './engine.js';
 
 // Smaller files stay with Chrome.
 const MIN_SIZE = 5 * 1024 * 1024;
+// Disk space to leave free on top of what a download needs.
+const SPARE = 256 * 1024 * 1024;
 
 // Active downloads. Every message from offscreen.js carries the whole record,
 // so a restarted service worker fills this in again.
@@ -49,6 +51,13 @@ function ensureOffscreen() {
 const sendToOffscreen = msg => chrome.runtime.sendMessage({ target: 'offscreen', ...msg });
 
 // ── Download lifecycle ────────────────────────────────────────────────────────
+// The parts and the saved file exist at the same time, so there must be room for both.
+async function hasRoom(size) {
+  const { quota, usage } = await navigator.storage.estimate();
+  const promised = [...downloads.values()].reduce((sum, job) => sum + 2 * job.totalBytes - job.bytesReceived, 0);
+  return quota - usage - promised > 2 * size + SPARE;
+}
+
 // Returns a job if the server can send this exact file in parts, otherwise null.
 // `url` is the original link; `source` is the address to ask, after any redirects.
 // `expectedSize` is what Chrome is receiving. A different answer means a second request gets
@@ -56,6 +65,7 @@ const sendToOffscreen = msg => chrome.runtime.sendMessage({ target: 'offscreen',
 async function prepare(url, source, filename, expectedSize) {
   const file = await probe(source);
   if (!file || file.size < MIN_SIZE || (expectedSize && file.size !== expectedSize)) return null;
+  if (!(await hasRoom(file.size))) return null; // Chrome needs room for one copy only
   await ensureOffscreen();
   return {
     id: crypto.randomUUID(),
@@ -123,13 +133,14 @@ chrome.downloads.onChanged.addListener(async ({ id, state }) => {
   if (!job) return; // not one of our saves
 
   await chrome.storage.session.remove(item.url);
-  sendToOffscreen({ type: 'CLEANUP', blobUrl: item.url }).catch(() => {});
+  await sendToOffscreen({ type: 'CLEANUP', blobUrl: item.url }).catch(() => {}); // frees the parts
   if (state.current === 'complete') {
     await finish(job, { state: 'complete', downloadId: id });
     showNotification('Download Complete', job.filename);
+  } else if (item.error === 'USER_CANCELED') {
+    await finish(job, { state: 'cancelled' });
   } else {
-    await finish(job, { state: 'error', error: item.error || 'Could not save the file' });
-    showNotification('Download Failed', job.filename);
+    await fail(job, `Could not save the file (${item.error})`);
   }
 });
 
@@ -168,7 +179,7 @@ async function handleMessage(msg) {
       return;
 
     case 'PARTS_DONE':
-      downloads.set(msg.job.id, msg.job);
+      downloads.set(msg.job.id, Object.assign(msg.job, { state: 'saving' }));
       return save(msg.job, msg.blobUrl).catch(e => fail(msg.job, e.message));
 
     case 'FAILED':
